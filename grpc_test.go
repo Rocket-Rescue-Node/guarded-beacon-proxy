@@ -69,11 +69,9 @@ func (m *mockServer) SubmitValidatorRegistrations(ctx context.Context, req *ethp
 	return &empty.Empty{}, nil
 }
 
-func grpcTestServer(t *testing.T) (*grpc.Server, net.Listener, chan error) {
+func grpcTestServer(t *testing.T, srv ethpbv1alpha1.BeaconNodeValidatorServer) (*grpc.Server, net.Listener, chan error) {
 	errChan := make(chan error)
 	out := grpc.NewServer()
-
-	srv := &mockServer{}
 
 	ethpbv1alpha1.RegisterBeaconNodeValidatorServer(out, srv)
 
@@ -194,11 +192,15 @@ func registerValidator(client ethpbv1alpha1.BeaconNodeValidatorClient, customFee
 }
 
 func pre(t *testing.T) (*GuardedBeaconProxy, func() ethpbv1alpha1.BeaconNodeValidatorClient, func(t *testing.T) error) {
+	return preWithServer(t, &mockServer{})
+}
+
+func preWithServer(t *testing.T, srv ethpbv1alpha1.BeaconNodeValidatorServer) (*GuardedBeaconProxy, func() ethpbv1alpha1.BeaconNodeValidatorClient, func(t *testing.T) error) {
 	var conn *grpc.ClientConn
 	httpTS := testServer(handlerOK(), handlerOK(), handlerOK())
 	t.Logf("set up upstream http")
 
-	ts, listener, errChan := grpcTestServer(t)
+	ts, listener, errChan := grpcTestServer(t, srv)
 	t.Logf("set up upstream grpc")
 
 	gbp, start, stop := newGRPCGbp(t, listener, httpTS)

@@ -43,6 +43,11 @@ func (g *prepareBeaconProposerStreamGuard) SendMsg(m interface{}) error {
 }
 
 func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) error {
+	// Receive the message before inspecting it. The proxy only forwards m if we return nil.
+	if err := g.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+
 	pbMsg, ok := m.(proto.Message)
 	if !ok {
 		return status.Error(codes.Internal, "invalid request")
@@ -64,7 +69,7 @@ func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) error {
 
 	s, err := g.gbp.PrepareBeaconProposerGuard(normalized, g.ctx)
 	if s == Allowed {
-		return g.ServerStream.RecvMsg(m)
+		return nil
 	}
 
 	msg := ""
@@ -82,6 +87,11 @@ func (g *submitValidatorRegistrationsStreamGuard) SendMsg(m interface{}) error {
 }
 
 func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) error {
+	// Receive the message before inspecting it. The proxy only forwards m if we return nil.
+	if err := g.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+
 	pbMsg, ok := m.(proto.Message)
 	if !ok {
 		return status.Error(codes.Internal, "invalid request")
@@ -106,7 +116,7 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) error {
 
 	s, err := g.gbp.RegisterValidatorGuard(normalized, g.ctx)
 	if s == Allowed {
-		return g.ServerStream.RecvMsg(m)
+		return nil
 	}
 
 	msg := ""

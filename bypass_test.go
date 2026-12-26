@@ -1,0 +1,217 @@
+package guardedbeaconproxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	ethpbv1alpha1 "github.com/prysmaticlabs/prysm/v4/proto/prysm/v1alpha1"
+	"gotest.tools/assert"
+
+	empty "google.golang.org/protobuf/types/known/emptypb"
+)
+
+const goodRecipientHex = "0xabcf8e0d4e9587369b2301d0790347320302cc09"
+const badRecipientHex = "0x6666666666666666666666666666666666666666"
+
+type recordedRequest struct {
+	header        http.Header
+	contentLength int64
+	body          []byte
+}
+
+// recorder is an upstream beacon node which records every request that reaches it
+type recorder struct {
+	sync.Mutex
+	requests []recordedRequest
+}
+
+func (rec *recorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	rec.Lock()
+	defer rec.Unlock()
+	rec.requests = append(rec.requests, recordedRequest{r.Header.Clone(), r.ContentLength, body})
+	fmt.Fprint(w, okBody)
+}
+
+// take returns the requests recorded since the last call
+func (rec *recorder) take() []recordedRequest {
+	rec.Lock()
+	defer rec.Unlock()
+	out := rec.requests
+	rec.requests = nil
+	return out
+}
+
+func setStrictGuards(gbp *GuardedBeaconProxy) {
+	gbp.PrepareBeaconProposerGuard = func(r PrepareBeaconProposerRequest, _ context.Context) (AuthenticationStatus, error) {
+		for _, m := range r {
+			if !feeRecipientShouldOK(m.FeeRecipient) {
+				return Conflict, fmt.Errorf("incorrect fee recipient")
+			}
+		}
+		return Allowed, nil
+	}
+	gbp.RegisterValidatorGuard = func(r RegisterValidatorRequest, _ context.Context) (AuthenticationStatus, error) {
+		for _, m := range r {
+			if !feeRecipientShouldOK(m.Message.FeeRecipient) {
+				return Conflict, fmt.Errorf("incorrect fee recipient")
+			}
+		}
+		return Allowed, nil
+	}
+}
+
+func startRecorded(t *testing.T) (string, *recorder) {
+	rec := &recorder{}
+	ts := httptest.NewServer(rec)
+	t.Cleanup(ts.Close)
+	gbp, start, stop := newGbp(t, ts)
+	setStrictGuards(gbp)
+	go start(t)
+	t.Cleanup(stop)
+	return "http://" + gbp.Addr, rec
+}
+
+func post(t *testing.T, url string, body string, headers http.Header) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	assert.NilError(t, err)
+	req.Header = headers
+	res, err := http.DefaultClient.Do(req)
+	assert.NilError(t, err)
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, res.Body)
+	return res.StatusCode
+}
+
+func jsonHeaders() http.Header {
+	return http.Header{"Content-Type": {"application/json"}}
+}
+
+func TestAlternatePathsNotProxied(t *testing.T) {
+	base, rec := startRecorded(t)
+
+	for _, path := range []string{
+		pbpPath + "/",
+		pbpPath + "%2F",
+		pbpPath + "%2f",
+		pbpPath + "/?a=b",
+		"/eth/v1/validator/%70repare_beacon_proposer/",
+		"//eth/v1/validator/prepare_beacon_proposer/",
+		rvPath + "/",
+		rvPath + "%2F",
+	} {
+		t.Run(path, func(t *testing.T) {
+			code := post(t, base+path, "[]", jsonHeaders())
+			assert.Equal(t, code, http.StatusNotFound)
+			assert.Equal(t, len(rec.take()), 0)
+		})
+	}
+
+	// Unrelated validator endpoints still pass
+	assert.Equal(t, post(t, base+"/eth/v1/validator/duties/attester/1", "[]", jsonHeaders()), http.StatusOK)
+	assert.Equal(t, len(rec.take()), 1)
+}
+
+func TestAlternatePathsProxiedWithoutGuards(t *testing.T) {
+	rec := &recorder{}
+	ts := httptest.NewServer(rec)
+	defer ts.Close()
+	gbp, start, stop := newGbp(t, ts)
+	go start(t)
+	defer stop()
+
+	assert.Equal(t, post(t, "http://"+gbp.Addr+pbpPath+"/", "[]", jsonHeaders()), http.StatusOK)
+	assert.Equal(t, len(rec.take()), 1)
+}
+
+func TestOnlyCheckedJSONIsProxied(t *testing.T) {
+	base, rec := startRecorded(t)
+
+	pbp := `[{"validator_index":"1","fee_recipient":"%s","%s":"%s"}]%s`
+	rv := `[{"message":{"fee_recipient":"%s","%s":"%s","gas_limit":"1","timestamp":"2","pubkey":"0x03"},"signature":"0x04"}]%s`
+	wantPBP := `[{"validator_index":"1","fee_recipient":"` + goodRecipientHex + `"}]`
+	wantRV := `[{"message":{"fee_recipient":"` + goodRecipientHex + `","gas_limit":"1","timestamp":"2","pubkey":"0x03"},"signature":"0x04"}]`
+
+	for _, ep := range []struct{ path, tmpl, want string }{
+		{pbpPath, pbp, wantPBP},
+		{rvPath, rv, wantRV},
+	} {
+		for name, body := range map[string]string{
+			"case":      fmt.Sprintf(ep.tmpl, badRecipientHex, "FEE_RECIPIENT", goodRecipientHex, ""),
+			"duplicate": fmt.Sprintf(ep.tmpl, badRecipientHex, "fee_recipient", goodRecipientHex, ""),
+			"unknown":   fmt.Sprintf(ep.tmpl, goodRecipientHex, "feeRecipient", badRecipientHex, ""),
+			"trailing":  fmt.Sprintf(ep.tmpl, goodRecipientHex, "x", "y", `[{"fee_recipient":"`+badRecipientHex+`"}]`),
+		} {
+			t.Run(ep.path+"/"+name, func(t *testing.T) {
+				assert.Equal(t, post(t, base+ep.path, body, jsonHeaders()), http.StatusOK)
+				got := rec.take()
+				assert.Equal(t, len(got), 1)
+				assert.Equal(t, string(got[0].body), ep.want)
+				assert.Equal(t, got[0].contentLength, int64(len(ep.want)))
+				assert.Assert(t, json.Valid(got[0].body))
+			})
+		}
+
+		// The plain attack is still refused
+		body := fmt.Sprintf(ep.tmpl, badRecipientHex, "x", "y", "")
+		assert.Equal(t, post(t, base+ep.path, body, jsonHeaders()), http.StatusConflict)
+		assert.Equal(t, len(rec.take()), 0)
+	}
+}
+
+// recordingGRPC records the fee recipients which reach the upstream
+type recordingGRPC struct {
+	mockServer
+	sync.Mutex
+	seen [][]byte
+}
+
+func (m *recordingGRPC) PrepareBeaconProposer(_ context.Context, req *ethpbv1alpha1.PrepareBeaconProposerRequest) (*empty.Empty, error) {
+	m.Lock()
+	defer m.Unlock()
+	for _, r := range req.Recipients {
+		m.seen = append(m.seen, r.FeeRecipient)
+	}
+	return &empty.Empty{}, nil
+}
+
+func (m *recordingGRPC) SubmitValidatorRegistrations(_ context.Context, req *ethpbv1alpha1.SignedValidatorRegistrationsV1) (*empty.Empty, error) {
+	m.Lock()
+	defer m.Unlock()
+	for _, r := range req.Messages {
+		m.seen = append(m.seen, r.GetMessage().GetFeeRecipient())
+	}
+	return &empty.Empty{}, nil
+}
+
+func TestGRPCGuardRunsBeforeProxying(t *testing.T) {
+	rec := &recordingGRPC{}
+	gbp, start, stop := preWithServer(t, rec)
+	setStrictGuards(gbp)
+	client := start()
+
+	bad := bytes.Repeat([]byte{0x66}, 20)
+
+	for i := 0; i < 200; i++ {
+		assert.Assert(t, prepareBeaconProposer(client, bad) != nil)
+		assert.Assert(t, registerValidator(client, bad) != nil)
+	}
+
+	assert.NilError(t, prepareBeaconProposer(client, goodRecipient))
+	assert.NilError(t, registerValidator(client, goodRecipient))
+
+	// Stop the servers so that any straggling handlers finish
+	assert.NilError(t, stop(t))
+	rec.Lock()
+	defer rec.Unlock()
+	assert.DeepEqual(t, rec.seen, [][]byte{goodRecipient, goodRecipient})
+}

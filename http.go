@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strconv"
 
 	"github.com/Rocket-Rescue-Node/guarded-beacon-proxy/ssz"
 )
@@ -55,6 +56,24 @@ func cloneRequestBody(r *http.Request) (io.ReadCloser, error) {
 	return out, nil
 }
 
+// replaceRequestBody replaces the body with the JSON encoding of v.
+//
+// The upstream may not parse the client's bytes as we did, e.g., if they contain duplicate keys,
+// keys which differ only by case, or trailing data. Proxying a body made from the guarded values
+// ensures that the upstream sees what the guard saw.
+func replaceRequestBody(r *http.Request, v any) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.TransferEncoding = nil
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	return nil
+}
+
 func (gbp *GuardedBeaconProxy) httpError(w http.ResponseWriter, code int, err error) {
 	w.WriteHeader(code)
 	if err != nil {
@@ -64,14 +83,8 @@ func (gbp *GuardedBeaconProxy) httpError(w http.ResponseWriter, code int, err er
 }
 
 func (gbp *GuardedBeaconProxy) prepareBeaconProposer(w http.ResponseWriter, r *http.Request) bool {
-	reader, err := cloneRequestBody(r)
-	if err != nil {
-		gbp.httpError(w, http.StatusInternalServerError, nil)
-		return false
-	}
-
 	var proposers PrepareBeaconProposerRequest
-	if err := json.NewDecoder(reader).Decode(&proposers); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&proposers); err != nil {
 		gbp.httpError(w, http.StatusBadRequest, nil)
 		return false
 	}
@@ -82,16 +95,15 @@ func (gbp *GuardedBeaconProxy) prepareBeaconProposer(w http.ResponseWriter, r *h
 		return false
 	}
 
-	return true
-}
-
-func (gbp *GuardedBeaconProxy) registerValidator(w http.ResponseWriter, r *http.Request) bool {
-	reader, err := cloneRequestBody(r)
-	if err != nil {
+	if err := replaceRequestBody(r, proposers); err != nil {
 		gbp.httpError(w, http.StatusInternalServerError, nil)
 		return false
 	}
 
+	return true
+}
+
+func (gbp *GuardedBeaconProxy) registerValidator(w http.ResponseWriter, r *http.Request) bool {
 	// Check the content-type header
 	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
@@ -102,11 +114,17 @@ func (gbp *GuardedBeaconProxy) registerValidator(w http.ResponseWriter, r *http.
 	var validators RegisterValidatorRequest
 	switch contentType {
 	case "application/json":
-		if err := json.NewDecoder(reader).Decode(&validators); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&validators); err != nil {
 			gbp.httpError(w, http.StatusBadRequest, err)
 			return false
 		}
 	case "application/octet-stream":
+		// SSZ registrations are fixed-size, so the original bytes are unambiguous and can be proxied.
+		reader, err := cloneRequestBody(r)
+		if err != nil {
+			gbp.httpError(w, http.StatusInternalServerError, nil)
+			return false
+		}
 		if err, status := ssz.ToRegisterValidatorRequest(&validators, reader, gbp.MaxRequestBodySize); err != nil {
 			gbp.httpError(w, status, err)
 			return false
@@ -120,6 +138,13 @@ func (gbp *GuardedBeaconProxy) registerValidator(w http.ResponseWriter, r *http.
 	if status != Allowed {
 		gbp.httpError(w, status.httpStatus(), err)
 		return false
+	}
+
+	if contentType == "application/json" {
+		if err := replaceRequestBody(r, validators); err != nil {
+			gbp.httpError(w, http.StatusInternalServerError, nil)
+			return false
+		}
 	}
 
 	return true
