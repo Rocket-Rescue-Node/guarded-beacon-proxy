@@ -71,6 +71,20 @@ func (s *streamWithContext) Context() context.Context {
 	return s.ctx
 }
 
+// replaceMessage replaces what the proxy forwards with the encoding of v.
+//
+// As with replaceRequestBody, this ensures that the upstream sees what the guard saw. The client's bytes
+// could contain fields that the upstream knows but we don't, so v must have been parsed without them.
+func replaceMessage(m proto.Message, v proto.Message) error {
+	body, err := proto.Marshal(v)
+	if err != nil {
+		return status.Error(codes.Internal, "internal error")
+	}
+
+	m.ProtoReflect().SetUnknown(body)
+	return nil
+}
+
 type prepareBeaconProposerStreamGuard struct {
 	grpc.ServerStream
 	gbp *GuardedBeaconProxy
@@ -97,7 +111,7 @@ func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) (err error) {
 	pbp := &prysmpb.PrepareBeaconProposerRequest{}
 
 	unknown := []byte(pbMsg.ProtoReflect().GetUnknown())
-	err = proto.Unmarshal(unknown, pbp)
+	err = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(unknown, pbp)
 	if err != nil {
 		return status.Error(codes.Internal, "internal error")
 	}
@@ -113,7 +127,7 @@ func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) (err error) {
 
 	s, err := g.gbp.PrepareBeaconProposerGuard(normalized, g.ctx)
 	if s == Allowed {
-		return nil
+		return replaceMessage(pbMsg, pbp)
 	}
 
 	msg := ""
@@ -146,7 +160,7 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) (err er
 	svr := &prysmpb.SignedValidatorRegistrationsV1{}
 
 	unknown := []byte(pbMsg.ProtoReflect().GetUnknown())
-	err = proto.Unmarshal(unknown, svr)
+	err = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(unknown, svr)
 	if err != nil {
 		return status.Error(codes.Internal, "internal error")
 	}
@@ -168,7 +182,7 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) (err er
 
 	s, err := g.gbp.RegisterValidatorGuard(normalized, g.ctx)
 	if s == Allowed {
-		return nil
+		return replaceMessage(pbMsg, svr)
 	}
 
 	msg := ""

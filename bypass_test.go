@@ -18,6 +18,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"gotest.tools/assert"
 
 	empty "google.golang.org/protobuf/types/known/emptypb"
@@ -222,10 +224,11 @@ func TestHopByHopHeaders(t *testing.T) {
 	assert.Equal(t, len(rec.take()), 0)
 }
 
-// recordingGRPC records the fee recipients and metadata which reach the upstream
+// recordingGRPC records the requests, fee recipients and metadata which reach the upstream
 type recordingGRPC struct {
 	mockServer
 	sync.Mutex
+	requests []proto.Message
 	seen     [][]byte
 	metadata metadata.MD
 }
@@ -234,6 +237,7 @@ func (m *recordingGRPC) PrepareBeaconProposer(ctx context.Context, req *ethpbv1a
 	m.Lock()
 	defer m.Unlock()
 	m.metadata, _ = metadata.FromIncomingContext(ctx)
+	m.requests = append(m.requests, req)
 	for _, r := range req.Recipients {
 		m.seen = append(m.seen, r.FeeRecipient)
 	}
@@ -243,6 +247,7 @@ func (m *recordingGRPC) PrepareBeaconProposer(ctx context.Context, req *ethpbv1a
 func (m *recordingGRPC) SubmitValidatorRegistrations(_ context.Context, req *ethpbv1alpha1.SignedValidatorRegistrationsV1) (*empty.Empty, error) {
 	m.Lock()
 	defer m.Unlock()
+	m.requests = append(m.requests, req)
 	for _, r := range req.Messages {
 		m.seen = append(m.seen, r.GetMessage().GetFeeRecipient())
 	}
@@ -280,6 +285,54 @@ func TestGRPCGuardRunsBeforeProxying(t *testing.T) {
 	rec.Lock()
 	defer rec.Unlock()
 	assert.DeepEqual(t, rec.seen, [][]byte{goodRecipient, goodRecipient})
+}
+
+func TestGRPCUnknownFieldsNotProxied(t *testing.T) {
+	rec := &recordingGRPC{}
+	gbp, start, stop := preWithServer(t, rec)
+	setStrictGuards(gbp)
+	client := start()
+
+	pbp := &ethpbv1alpha1.PrepareBeaconProposerRequest{
+		Recipients: []*ethpbv1alpha1.PrepareBeaconProposerRequest_FeeRecipientContainer{{
+			FeeRecipient:   goodRecipient,
+			ValidatorIndex: 100,
+		}},
+	}
+	svr := &ethpbv1alpha1.SignedValidatorRegistrationsV1{
+		Messages: []*ethpbv1alpha1.SignedValidatorRegistrationV1{{
+			Message: &ethpbv1alpha1.ValidatorRegistrationV1{
+				FeeRecipient: goodRecipient,
+				GasLimit:     60000000,
+				Timestamp:    1766620800,
+				Pubkey:       bytes.Repeat([]byte{0xab}, 48),
+			},
+			Signature: bytes.Repeat([]byte{0xcd}, 96),
+		}},
+	}
+	expected := []proto.Message{proto.Clone(pbp), proto.Clone(svr)}
+
+	// A newer upstream could know what this field means
+	field := protowire.AppendString(protowire.AppendTag(nil, 1000, protowire.BytesType), badRecipientHex)
+	for _, m := range []proto.Message{pbp, pbp.Recipients[0], svr, svr.Messages[0], svr.Messages[0].Message} {
+		m.ProtoReflect().SetUnknown(field)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := client.PrepareBeaconProposer(ctx, pbp)
+	assert.NilError(t, err)
+	_, err = client.SubmitValidatorRegistrations(ctx, svr)
+	assert.NilError(t, err)
+
+	// Stop the servers so that any straggling handlers finish
+	assert.NilError(t, stop(t))
+	rec.Lock()
+	defer rec.Unlock()
+	assert.Equal(t, len(rec.requests), len(expected))
+	for i := range expected {
+		assert.Assert(t, proto.Equal(rec.requests[i], expected[i]), "got %v", rec.requests[i])
+	}
 }
 
 func TestGRPCMalformedMethod(t *testing.T) {
