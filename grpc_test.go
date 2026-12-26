@@ -263,7 +263,7 @@ func TestUnguardedAuthedGRPC(t *testing.T) {
 	mdAllowed := "dormouse"
 	gbp, start, stop := pre(t)
 
-	gbp.GRPCAuthenticator = func(md metadata.MD) (AuthenticationStatus, context.Context, error) {
+	gbp.GRPCAuthenticator = func(_ context.Context, _ string, md metadata.MD) (AuthenticationStatus, context.Context, error) {
 		t.Log("grpc metadata", fmt.Sprint(md))
 		val, exists := md[mdKey]
 		if !exists || len(val) < 1 {
@@ -340,7 +340,7 @@ var testkey ctxKey = "testkey"
 func TestGRPCGuardedUnauthedWithContext(t *testing.T) {
 	gbp, start, stop := pre(t)
 
-	gbp.GRPCAuthenticator = func(md metadata.MD) (AuthenticationStatus, context.Context, error) {
+	gbp.GRPCAuthenticator = func(_ context.Context, _ string, md metadata.MD) (AuthenticationStatus, context.Context, error) {
 
 		return Allowed, context.WithValue(context.Background(), testkey, "testvalue"), nil
 	}

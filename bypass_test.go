@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	ethpbv1alpha1 "github.com/prysmaticlabs/prysm/v4/proto/prysm/v1alpha1"
 	"google.golang.org/grpc/codes"
@@ -221,16 +222,18 @@ func TestHopByHopHeaders(t *testing.T) {
 	assert.Equal(t, len(rec.take()), 0)
 }
 
-// recordingGRPC records the fee recipients which reach the upstream
+// recordingGRPC records the fee recipients and metadata which reach the upstream
 type recordingGRPC struct {
 	mockServer
 	sync.Mutex
-	seen [][]byte
+	seen     [][]byte
+	metadata metadata.MD
 }
 
-func (m *recordingGRPC) PrepareBeaconProposer(_ context.Context, req *ethpbv1alpha1.PrepareBeaconProposerRequest) (*empty.Empty, error) {
+func (m *recordingGRPC) PrepareBeaconProposer(ctx context.Context, req *ethpbv1alpha1.PrepareBeaconProposerRequest) (*empty.Empty, error) {
 	m.Lock()
 	defer m.Unlock()
+	m.metadata, _ = metadata.FromIncomingContext(ctx)
 	for _, r := range req.Recipients {
 		m.seen = append(m.seen, r.FeeRecipient)
 	}
@@ -304,7 +307,7 @@ func TestGRPCPanicsRecovered(t *testing.T) {
 	var logs bytes.Buffer
 	gbp, start, stop := pre(t)
 	gbp.ErrorLog = log.New(&logs, "", 0)
-	gbp.GRPCAuthenticator = func(md metadata.MD) (AuthenticationStatus, context.Context, error) {
+	gbp.GRPCAuthenticator = func(_ context.Context, _ string, md metadata.MD) (AuthenticationStatus, context.Context, error) {
 		if len(md.Get("panic")) > 0 {
 			panic("authenticator panicked")
 		}
@@ -331,6 +334,68 @@ func TestGRPCPanicsRecovered(t *testing.T) {
 	assert.NilError(t, stop(t))
 	for _, msg := range []string{"authenticator panicked", "pbp guard panicked", "rv guard panicked"} {
 		assert.Assert(t, strings.Contains(logs.String(), msg), msg)
+	}
+}
+
+func TestGRPCAuthenticatorMethod(t *testing.T) {
+	rec := &recordingGRPC{}
+	gbp, start, stop := preWithServer(t, rec)
+	gbp.GRPCAuthenticator = func(_ context.Context, method string, md metadata.MD) (AuthenticationStatus, context.Context, error) {
+		if method != "/ethereum.eth.v1alpha1.BeaconNodeValidator/PrepareBeaconProposer" {
+			return NotFound, nil, fmt.Errorf("unknown method")
+		}
+		md.Delete("Dropped")
+		return Allowed, nil, nil
+	}
+	client := start()
+
+	assert.Equal(t, status.Code(registerValidator(client, goodRecipient)), codes.Unimplemented)
+	assert.NilError(t, prepareBeaconProposer(client, goodRecipient, "Dropped", "a", "Kept", "b"))
+
+	assert.NilError(t, stop(t))
+	rec.Lock()
+	defer rec.Unlock()
+	assert.DeepEqual(t, rec.seen, [][]byte{goodRecipient})
+	assert.Equal(t, len(rec.metadata.Get("Dropped")), 0)
+	assert.DeepEqual(t, rec.metadata.Get("Kept"), []string{"b"})
+}
+
+func TestGRPCGuardSeesDisconnect(t *testing.T) {
+	for name, authenticator := range map[string]GRPCAuthenticator{
+		"NoAuthenticator": nil,
+		"NoContext": func(context.Context, string, metadata.MD) (AuthenticationStatus, context.Context, error) {
+			return Allowed, nil, nil
+		},
+		"DerivedContext": func(ctx context.Context, _ string, _ metadata.MD) (AuthenticationStatus, context.Context, error) {
+			return Allowed, context.WithValue(ctx, testkey, "testvalue"), nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gbp, start, stop := pre(t)
+			gbp.GRPCAuthenticator = authenticator
+			guarding, disconnected := make(chan struct{}), make(chan bool, 1)
+			gbp.PrepareBeaconProposerGuard = func(_ PrepareBeaconProposerRequest, ctx context.Context) (AuthenticationStatus, error) {
+				close(guarding)
+				select {
+				case <-ctx.Done():
+					disconnected <- true
+				case <-time.After(5 * time.Second):
+					disconnected <- false
+				}
+				return Allowed, nil
+			}
+			client := start()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				<-guarding
+				cancel()
+			}()
+			_, err := client.PrepareBeaconProposer(ctx, &ethpbv1alpha1.PrepareBeaconProposerRequest{})
+			assert.Equal(t, status.Code(err), codes.Canceled)
+			assert.Assert(t, <-disconnected)
+			assert.NilError(t, stop(t))
+		})
 	}
 }
 
