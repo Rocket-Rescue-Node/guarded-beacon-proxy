@@ -202,6 +202,10 @@ func (gbp *GuardedBeaconProxy) Serve(httpListener net.Listener, grpcListener *ne
 
 	router := mux.NewRouter()
 
+	// Middleware runs in the order it's added. This must be first, so that authentication and the guards
+	// only see headers that the upstream will see.
+	router.Use(hopByHopMiddleware)
+
 	if gbp.PrepareBeaconProposerGuard != nil {
 		router.Path(prepareBeaconProposerPath).HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {

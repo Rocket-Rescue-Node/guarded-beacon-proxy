@@ -194,6 +194,31 @@ func TestAmbiguousBodyHeaders(t *testing.T) {
 	}
 }
 
+func TestHopByHopHeaders(t *testing.T) {
+	base, rec := startRecorded(t)
+
+	// If the upstream switched protocols, the client could send it unguarded requests
+	h := http.Header{"Connection": {"Upgrade, HTTP2-Settings"}, "Upgrade": {"h2c"}, "Http2-Settings": {"AAMAAABk"}}
+	assert.Equal(t, post(t, base+"/eth/v1/node/version", "", h), http.StatusOK)
+	got := rec.take()
+	assert.Equal(t, len(got), 1)
+	for _, name := range []string{"Connection", "Upgrade", "Http2-Settings"} {
+		assert.Equal(t, len(got[0].header.Values(name)), 0, name)
+	}
+
+	// The guard sets Content-Type, and the client can't have it dropped afterwards
+	h = jsonHeaders()
+	h.Set("Connection", "Content-Type")
+	assert.Equal(t, post(t, base+pbpPath, "[]", h), http.StatusOK)
+	got = rec.take()
+	assert.Equal(t, len(got), 1)
+	assert.DeepEqual(t, got[0].header.Values("Content-Type"), []string{"application/json"})
+
+	// The guard needs Content-Type, and doesn't see it if the upstream won't
+	assert.Equal(t, post(t, base+rvPath, "[]", h), http.StatusUnsupportedMediaType)
+	assert.Equal(t, len(rec.take()), 0)
+}
+
 // recordingGRPC records the fee recipients which reach the upstream
 type recordingGRPC struct {
 	mockServer

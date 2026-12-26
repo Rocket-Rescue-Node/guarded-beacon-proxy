@@ -50,6 +50,25 @@ func (gbp *GuardedBeaconProxy) authenticationMiddleware(next http.Handler) http.
 	})
 }
 
+// hopByHopMiddleware drops headers which only apply to the client's connection to the proxy.
+//
+// httputil.ReverseProxy also does this, but only after the guards have run, so a client could have it
+// drop a header that a guard checked or set. It would also let the client and upstream switch protocols,
+// after which it blindly copies bytes between them, and nothing the client sends is guarded.
+func hopByHopMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, value := range r.Header.Values("Connection") {
+			for _, name := range strings.Split(value, ",") {
+				r.Header.Del(strings.TrimSpace(name))
+			}
+		}
+		r.Header.Del("Connection")
+		r.Header.Del("Upgrade")
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 func cloneRequestBody(r *http.Request) (io.ReadCloser, error) {
 	// Use an io.TeeReader to return a reader that re-writes the body to the original request body.
 	buf := bytes.NewBuffer(nil)
