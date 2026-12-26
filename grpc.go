@@ -32,6 +32,10 @@ import (
 // information.
 type GRPCAuthenticator func(metadata.MD) (AuthenticationStatus, context.Context, error)
 
+// Fee recipients of any other length would be truncated or padded before being guarded,
+// and the upstream may not do so in the same way.
+var errInvalidFeeRecipient = status.Error(codes.InvalidArgument, "invalid fee recipient length")
+
 type prepareBeaconProposerStreamGuard struct {
 	grpc.ServerStream
 	gbp *GuardedBeaconProxy
@@ -63,6 +67,9 @@ func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) error {
 
 	normalized := make(PrepareBeaconProposerRequest, len(pbp.Recipients))
 	for i, recipient := range pbp.Recipients {
+		if len(recipient.FeeRecipient) != common.AddressLength {
+			return errInvalidFeeRecipient
+		}
 		normalized[i].ValidatorIndex = strconv.FormatUint(uint64(recipient.ValidatorIndex), 10)
 		normalized[i].FeeRecipient = common.BytesToAddress(recipient.FeeRecipient).String()
 	}
@@ -107,6 +114,12 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) error {
 
 	normalized := make(RegisterValidatorRequest, len(svr.Messages))
 	for i, message := range svr.Messages {
+		if message.Message == nil {
+			return status.Error(codes.InvalidArgument, "missing registration message")
+		}
+		if len(message.Message.FeeRecipient) != common.AddressLength {
+			return errInvalidFeeRecipient
+		}
 		normalized[i].Signature = "0x" + hex.EncodeToString(message.Signature)
 		normalized[i].Message.FeeRecipient = common.BytesToAddress(message.Message.FeeRecipient).String()
 		normalized[i].Message.GasLimit = strconv.FormatUint(uint64(message.Message.GasLimit), 10)
@@ -136,7 +149,11 @@ func (gbp *GuardedBeaconProxy) payloadInterceptor() grpc.StreamServerInterceptor
 
 	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 
+		// Only accept exactly "/service/method"
 		method := strings.Split(info.FullMethod, "/")
+		if len(method) != 3 || method[0] != "" {
+			return status.Errorf(codes.Unimplemented, "malformed method name %q", info.FullMethod)
+		}
 		_, matched := services[method[1]]
 		if !matched {
 			return status.Errorf(codes.Unimplemented, "unknown service %s", method[1])

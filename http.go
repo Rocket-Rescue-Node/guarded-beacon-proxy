@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Rocket-Rescue-Node/guarded-beacon-proxy/ssz"
 )
@@ -25,6 +27,8 @@ import (
 // Any error returned will be sent back to the client, so do not encode sensitive
 // information.
 type HTTPAuthenticator func(*http.Request) (AuthenticationStatus, context.Context, error)
+
+var errContentEncoding = errors.New("content encoding is not supported")
 
 // If true is returned, the upstream will proxy the request.
 type httpGuard func(w http.ResponseWriter, r *http.Request) bool
@@ -71,7 +75,19 @@ func replaceRequestBody(r *http.Request, v any) error {
 	r.ContentLength = int64(len(body))
 	r.TransferEncoding = nil
 	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	r.Header.Set("Content-Type", "application/json")
 	return nil
+}
+
+// hasContentEncoding returns true if the client claims the body is compressed.
+// Guards inspect the body as-is, so the upstream mustn't be told to decode it.
+func hasContentEncoding(r *http.Request) bool {
+	for _, encoding := range r.Header.Values("Content-Encoding") {
+		if encoding != "" && !strings.EqualFold(encoding, "identity") {
+			return true
+		}
+	}
+	return false
 }
 
 func (gbp *GuardedBeaconProxy) httpError(w http.ResponseWriter, code int, err error) {
@@ -83,6 +99,11 @@ func (gbp *GuardedBeaconProxy) httpError(w http.ResponseWriter, code int, err er
 }
 
 func (gbp *GuardedBeaconProxy) prepareBeaconProposer(w http.ResponseWriter, r *http.Request) bool {
+	if hasContentEncoding(r) {
+		gbp.httpError(w, http.StatusUnsupportedMediaType, errContentEncoding)
+		return false
+	}
+
 	var proposers PrepareBeaconProposerRequest
 	if err := json.NewDecoder(r.Body).Decode(&proposers); err != nil {
 		gbp.httpError(w, http.StatusBadRequest, nil)
@@ -104,6 +125,11 @@ func (gbp *GuardedBeaconProxy) prepareBeaconProposer(w http.ResponseWriter, r *h
 }
 
 func (gbp *GuardedBeaconProxy) registerValidator(w http.ResponseWriter, r *http.Request) bool {
+	if hasContentEncoding(r) {
+		gbp.httpError(w, http.StatusUnsupportedMediaType, errContentEncoding)
+		return false
+	}
+
 	// Check the content-type header
 	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
@@ -145,6 +171,9 @@ func (gbp *GuardedBeaconProxy) registerValidator(w http.ResponseWriter, r *http.
 			gbp.httpError(w, http.StatusInternalServerError, nil)
 			return false
 		}
+	} else {
+		// Drop any additional Content-Type headers, which the upstream could prefer to the one we used.
+		r.Header.Set("Content-Type", contentType)
 	}
 
 	return true

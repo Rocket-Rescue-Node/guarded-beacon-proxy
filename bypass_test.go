@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	ethpbv1alpha1 "github.com/prysmaticlabs/prysm/v4/proto/prysm/v1alpha1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gotest.tools/assert"
 
 	empty "google.golang.org/protobuf/types/known/emptypb"
@@ -104,10 +106,16 @@ func TestAlternatePathsNotProxied(t *testing.T) {
 		pbpPath + "%2F",
 		pbpPath + "%2f",
 		pbpPath + "/?a=b",
+		pbpPath + ";a=b",
+		"/eth/v1/validator/PREPARE_beacon_proposer",
 		"/eth/v1/validator/%70repare_beacon_proposer/",
 		"//eth/v1/validator/prepare_beacon_proposer/",
+		"/eth/v1alpha1/validator/prepare_beacon_proposer",
 		rvPath + "/",
 		rvPath + "%2F",
+		rvPath + ";a=b",
+		"/eth/v1alpha1/validator/registration",
+		"/eth/v1alpha1/validator/registration/",
 	} {
 		t.Run(path, func(t *testing.T) {
 			code := post(t, base+path, "[]", jsonHeaders())
@@ -168,6 +176,24 @@ func TestOnlyCheckedJSONIsProxied(t *testing.T) {
 	}
 }
 
+func TestAmbiguousBodyHeaders(t *testing.T) {
+	base, rec := startRecorded(t)
+
+	// The upstream only sees the content type which the guard used
+	for _, path := range []string{pbpPath, rvPath} {
+		h := http.Header{"Content-Type": {"application/json", "application/octet-stream"}}
+		assert.Equal(t, post(t, base+path, "[]", h), http.StatusOK)
+		got := rec.take()
+		assert.Equal(t, len(got), 1)
+		assert.DeepEqual(t, got[0].header.Values("Content-Type"), []string{"application/json"})
+
+		h = jsonHeaders()
+		h.Set("Content-Encoding", "gzip")
+		assert.Equal(t, post(t, base+path, "[]", h), http.StatusUnsupportedMediaType)
+		assert.Equal(t, len(rec.take()), 0)
+	}
+}
+
 // recordingGRPC records the fee recipients which reach the upstream
 type recordingGRPC struct {
 	mockServer
@@ -200,11 +226,21 @@ func TestGRPCGuardRunsBeforeProxying(t *testing.T) {
 	client := start()
 
 	bad := bytes.Repeat([]byte{0x66}, 20)
+	// Truncates to the good recipient, but isn't an address
+	long := append(append([]byte{}, bad...), goodRecipient...)
 
 	for i := 0; i < 200; i++ {
-		assert.Assert(t, prepareBeaconProposer(client, bad) != nil)
-		assert.Assert(t, registerValidator(client, bad) != nil)
+		for _, recipient := range [][]byte{bad, long, {}} {
+			assert.Assert(t, prepareBeaconProposer(client, recipient) != nil)
+			assert.Assert(t, registerValidator(client, recipient) != nil)
+		}
 	}
+
+	// A registration without a message must not crash the proxy
+	_, err := client.SubmitValidatorRegistrations(context.Background(), &ethpbv1alpha1.SignedValidatorRegistrationsV1{
+		Messages: []*ethpbv1alpha1.SignedValidatorRegistrationV1{{}},
+	})
+	assert.Assert(t, err != nil)
 
 	assert.NilError(t, prepareBeaconProposer(client, goodRecipient))
 	assert.NilError(t, registerValidator(client, goodRecipient))
@@ -214,4 +250,25 @@ func TestGRPCGuardRunsBeforeProxying(t *testing.T) {
 	rec.Lock()
 	defer rec.Unlock()
 	assert.DeepEqual(t, rec.seen, [][]byte{goodRecipient, goodRecipient})
+}
+
+func TestGRPCMalformedMethod(t *testing.T) {
+	gbp, start, stop := pre(t)
+	setStrictGuards(gbp)
+	_ = start()
+	conn, err := dial(t, gbp.GRPCAddr)
+	assert.NilError(t, err)
+	defer conn.Close()
+
+	for _, method := range []string{
+		"a/ethereum.eth.v1alpha1.Node",
+		"/a/ethereum.eth.v1alpha1.BeaconNodeValidator/PrepareBeaconProposer",
+		"/ethereum.eth.v1alpha1.BeaconNodeValidator/PrepareBeaconProposer/",
+		"/ethereum.eth.v1alpha1.BeaconNodeValidator/x/PrepareBeaconProposer",
+		"//ethereum.eth.v1alpha1.BeaconNodeValidator",
+	} {
+		err := conn.Invoke(context.Background(), method, &empty.Empty{}, &empty.Empty{})
+		assert.Equal(t, status.Code(err), codes.Unimplemented, method)
+	}
+	assert.NilError(t, stop(t))
 }

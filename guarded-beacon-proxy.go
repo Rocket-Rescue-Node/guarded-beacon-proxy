@@ -18,10 +18,16 @@ import (
 	"google.golang.org/grpc"
 )
 
-// Guarded endpoints
 const (
-	prepareBeaconProposerPath = "/eth/v1/validator/prepare_beacon_proposer"
-	registerValidatorPath     = "/eth/v1/validator/register_validator"
+	prepareBeaconProposerName = "prepare_beacon_proposer"
+	registerValidatorName     = "register_validator"
+
+	// Guarded endpoints
+	prepareBeaconProposerPath = "/eth/v1/validator/" + prepareBeaconProposerName
+	registerValidatorPath     = "/eth/v1/validator/" + registerValidatorName
+
+	// Prysm also serves both endpoints under /eth/v1alpha1, but uses a different name for register_validator
+	prysmRegisterValidatorPath = "/eth/v1alpha1/validator/registration"
 )
 
 type RegisterValidatorRequest = jsontypes.RegisterValidatorRequest
@@ -167,18 +173,20 @@ func (gbp *GuardedBeaconProxy) limitRequestBodyHandlerFunc(next httpGuard) httpG
 
 // isGuardedAlias returns true for any path which an upstream might treat as a guarded endpoint.
 //
-// Some upstreams ignore trailing slashes. The exact paths are routed to the guards before this is
-// checked, so anything that matches here would otherwise be proxied without being guarded.
+// Upstreams vary in how they handle trailing slashes, path parameters, and case, so this matches
+// any path containing a guarded endpoint's name. The exact paths are routed to the guards before
+// this is checked, so anything that matches here would otherwise be proxied without being guarded.
 func (gbp *GuardedBeaconProxy) isGuardedAlias(r *http.Request, _ *mux.RouteMatch) bool {
-	path := strings.TrimRight(r.URL.Path, "/")
+	path := strings.ToLower(r.URL.Path)
 	isAlias := false
 
 	if gbp.PrepareBeaconProposerGuard != nil {
-		isAlias = isAlias || path == prepareBeaconProposerPath
+		isAlias = isAlias || strings.Contains(path, prepareBeaconProposerName)
 	}
 
 	if gbp.RegisterValidatorGuard != nil {
-		isAlias = isAlias || path == registerValidatorPath
+		isAlias = isAlias || strings.Contains(path, registerValidatorName)
+		isAlias = isAlias || strings.Contains(path, prysmRegisterValidatorPath)
 	}
 
 	return isAlias
