@@ -22,6 +22,7 @@ const (
 	Conflict
 	TooManyRequests
 	InternalError
+	NotFound
 )
 
 func (a AuthenticationStatus) httpStatus() int {
@@ -40,6 +41,8 @@ func (a AuthenticationStatus) httpStatus() int {
 		return http.StatusTooManyRequests
 	case InternalError:
 		return http.StatusInternalServerError
+	case NotFound:
+		return http.StatusNotFound
 	}
 
 	return http.StatusNotImplemented
@@ -61,6 +64,8 @@ func (a AuthenticationStatus) grpcStatus() codes.Code {
 		return codes.ResourceExhausted
 	case InternalError:
 		return codes.Internal
+	case NotFound:
+		return codes.NotFound
 	}
 
 	return codes.Unimplemented

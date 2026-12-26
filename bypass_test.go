@@ -333,3 +333,19 @@ func TestGRPCPanicsRecovered(t *testing.T) {
 		assert.Assert(t, strings.Contains(logs.String(), msg), msg)
 	}
 }
+
+func TestNotFoundStatus(t *testing.T) {
+	rec := &recorder{}
+	ts := httptest.NewServer(rec)
+	defer ts.Close()
+	gbp, start, stop := newGbp(t, ts)
+	gbp.HTTPAuthenticator = func(*http.Request) (AuthenticationStatus, context.Context, error) {
+		return NotFound, nil, fmt.Errorf("unknown endpoint")
+	}
+	go start(t)
+	defer stop()
+
+	assert.Equal(t, post(t, "http://"+gbp.Addr+"/lighthouse/finalize", "{}", jsonHeaders()), http.StatusNotFound)
+	assert.Equal(t, len(rec.take()), 0)
+	assert.Equal(t, NotFound.grpcStatus(), codes.NotFound)
+}
