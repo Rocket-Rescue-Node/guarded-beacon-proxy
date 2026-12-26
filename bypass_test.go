@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	ethpbv1alpha1 "github.com/prysmaticlabs/prysm/v4/proto/prysm/v1alpha1"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"gotest.tools/assert"
 
@@ -296,4 +298,38 @@ func TestGRPCMalformedMethod(t *testing.T) {
 		assert.Equal(t, status.Code(err), codes.Unimplemented, method)
 	}
 	assert.NilError(t, stop(t))
+}
+
+func TestGRPCPanicsRecovered(t *testing.T) {
+	var logs bytes.Buffer
+	gbp, start, stop := pre(t)
+	gbp.ErrorLog = log.New(&logs, "", 0)
+	gbp.GRPCAuthenticator = func(md metadata.MD) (AuthenticationStatus, context.Context, error) {
+		if len(md.Get("panic")) > 0 {
+			panic("authenticator panicked")
+		}
+		return Allowed, nil, nil
+	}
+	gbp.PrepareBeaconProposerGuard = func(PrepareBeaconProposerRequest, context.Context) (AuthenticationStatus, error) {
+		panic("pbp guard panicked")
+	}
+	gbp.RegisterValidatorGuard = func(RegisterValidatorRequest, context.Context) (AuthenticationStatus, error) {
+		panic("rv guard panicked")
+	}
+	client := start()
+
+	for _, err := range []error{
+		prepareBeaconProposer(client, goodRecipient, "panic", "true"),
+		prepareBeaconProposer(client, goodRecipient),
+		registerValidator(client, goodRecipient),
+	} {
+		assert.Equal(t, status.Code(err), codes.Internal)
+		// The client doesn't get to see why
+		assert.Assert(t, !strings.Contains(err.Error(), "panicked"), err.Error())
+	}
+
+	assert.NilError(t, stop(t))
+	for _, msg := range []string{"authenticator panicked", "pbp guard panicked", "rv guard panicked"} {
+		assert.Assert(t, strings.Contains(logs.String(), msg), msg)
+	}
 }

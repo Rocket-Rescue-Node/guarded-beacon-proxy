@@ -3,6 +3,8 @@ package guardedbeaconproxy
 import (
 	"context"
 	"encoding/hex"
+	"log"
+	"runtime/debug"
 	"strconv"
 	"strings"
 
@@ -36,6 +38,24 @@ type GRPCAuthenticator func(metadata.MD) (AuthenticationStatus, context.Context,
 // and the upstream may not do so in the same way.
 var errInvalidFeeRecipient = status.Error(codes.InvalidArgument, "invalid fee recipient length")
 
+// recoverPanic converts a panic into an error, and must be deferred wherever an authenticator or guard
+// is called. Unlike net/http, grpc-go doesn't recover from panics, so one would crash the whole process.
+//
+// Recovering in the interceptor isn't enough, as the proxy receives messages in a separate goroutine.
+func (gbp *GuardedBeaconProxy) recoverPanic(err *error) {
+	r := recover()
+	if r == nil {
+		return
+	}
+
+	printf := log.Printf
+	if gbp.ErrorLog != nil {
+		printf = gbp.ErrorLog.Printf
+	}
+	printf("panic serving gRPC: %v\n%s", r, debug.Stack())
+	*err = status.Error(codes.Internal, "internal error")
+}
+
 type prepareBeaconProposerStreamGuard struct {
 	grpc.ServerStream
 	gbp *GuardedBeaconProxy
@@ -46,7 +66,9 @@ func (g *prepareBeaconProposerStreamGuard) SendMsg(m interface{}) error {
 	return g.ServerStream.SendMsg(m)
 }
 
-func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) error {
+func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) (err error) {
+	defer g.gbp.recoverPanic(&err)
+
 	// Receive the message before inspecting it. The proxy only forwards m if we return nil.
 	if err := g.ServerStream.RecvMsg(m); err != nil {
 		return err
@@ -60,7 +82,7 @@ func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) error {
 	pbp := &prysmpb.PrepareBeaconProposerRequest{}
 
 	unknown := []byte(pbMsg.ProtoReflect().GetUnknown())
-	err := proto.Unmarshal(unknown, pbp)
+	err = proto.Unmarshal(unknown, pbp)
 	if err != nil {
 		return status.Error(codes.Internal, "internal error")
 	}
@@ -93,7 +115,9 @@ func (g *submitValidatorRegistrationsStreamGuard) SendMsg(m interface{}) error {
 	return g.ServerStream.SendMsg(m)
 }
 
-func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) error {
+func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) (err error) {
+	defer g.gbp.recoverPanic(&err)
+
 	// Receive the message before inspecting it. The proxy only forwards m if we return nil.
 	if err := g.ServerStream.RecvMsg(m); err != nil {
 		return err
@@ -107,7 +131,7 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) error {
 	svr := &prysmpb.SignedValidatorRegistrationsV1{}
 
 	unknown := []byte(pbMsg.ProtoReflect().GetUnknown())
-	err := proto.Unmarshal(unknown, svr)
+	err = proto.Unmarshal(unknown, svr)
 	if err != nil {
 		return status.Error(codes.Internal, "internal error")
 	}
@@ -147,7 +171,8 @@ func (gbp *GuardedBeaconProxy) payloadInterceptor() grpc.StreamServerInterceptor
 		"ethereum.eth.v1alpha1.Node":                struct{}{},
 	}
 
-	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer gbp.recoverPanic(&err)
 
 		// Only accept exactly "/service/method"
 		method := strings.Split(info.FullMethod, "/")
