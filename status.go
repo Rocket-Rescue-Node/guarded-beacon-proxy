@@ -65,7 +65,8 @@ func (a AuthenticationStatus) grpcStatus() codes.Code {
 	case InternalError:
 		return codes.Internal
 	case NotFound:
-		return codes.NotFound
+		// This is what a server returns for a method it doesn't have, so clients know to try another one
+		return codes.Unimplemented
 	}
 
 	return codes.Unimplemented

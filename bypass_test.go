@@ -347,5 +347,5 @@ func TestNotFoundStatus(t *testing.T) {
 
 	assert.Equal(t, post(t, "http://"+gbp.Addr+"/lighthouse/finalize", "{}", jsonHeaders()), http.StatusNotFound)
 	assert.Equal(t, len(rec.take()), 0)
-	assert.Equal(t, NotFound.grpcStatus(), codes.NotFound)
+	assert.Equal(t, NotFound.grpcStatus(), codes.Unimplemented)
 }
