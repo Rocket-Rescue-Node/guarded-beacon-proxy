@@ -11,26 +11,26 @@ For example, a proxy can be instantiated like so:
 ```golang
         beaconURL, _ := url.Parse("http://eth2:5052")
         pr := &gbp.GuardedBeaconProxy{
-                Addr:                       "http://0.0.0.0:8052",
+                Addr:                       "0.0.0.0:8052",
                 BeaconURL:                  beaconURL,
                 GRPCAddr:                   "0.0.0.0:8053",
                 GRPCBeaconURL:              "eth2:5053",
 
-                HTTPAuthenticator:          func(r *http.Request) (AuthenticationStatus, context.Context, error) {
+                HTTPAuthenticator:          func(r *http.Request) (gbp.AuthenticationStatus, context.Context, error) {
                         // Add your authentication here
-                        return gbp.Authorized, nil, nil
+                        return gbp.Allowed, nil, nil
                 },
-                GRPCAuthenticator:          func(ctx context.Context, method string, md metadata.MD) (AuthenticationStatus, context.Context, error) {
+                GRPCAuthenticator:          func(ctx context.Context, method string, md metadata.MD) (gbp.AuthenticationStatus, context.Context, error) {
                         // Add your authentication here
-                        return gbp.Authorized, nil, nil
+                        return gbp.Allowed, nil, nil
                 },
-                PrepareBeaconProposerGuard: func(PrepareBeaconProposerRequest r, ctx context.Context) (AuthenticationStatus, error) {
+                PrepareBeaconProposerGuard: func(r gbp.PrepareBeaconProposerRequest, ctx context.Context) (gbp.AuthenticationStatus, error) {
                         // Add your fee recipient validation here
-                        return gbp.Authorized, nil
+                        return gbp.Allowed, nil
                 },
-                RegisterValidatorGuard:     func(r RegisterValidatorRequest, ctx context.Context) (AuthenticationStatus, error) {
+                RegisterValidatorGuard:     func(r gbp.RegisterValidatorRequest, ctx context.Context) (gbp.AuthenticationStatus, error) {
                         // Add your fee recipient validation here
-                        return gbp.Authorized, nil
+                        return gbp.Allowed, nil
                 },
         }
         pr.TLS.CertFile = "/etc/ssl/certs/mycert/certfile"
