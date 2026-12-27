@@ -9,12 +9,25 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Rocket-Rescue-Node/guarded-beacon-proxy/jsontypes"
 	"github.com/gorilla/mux"
 	"github.com/mwitkow/grpc-proxy/proxy"
 	"google.golang.org/grpc"
+)
+
+const (
+	prepareBeaconProposerName = "prepare_beacon_proposer"
+	registerValidatorName     = "register_validator"
+
+	// Guarded endpoints
+	prepareBeaconProposerPath = "/eth/v1/validator/" + prepareBeaconProposerName
+	registerValidatorPath     = "/eth/v1/validator/" + registerValidatorName
+
+	// Prysm also serves both endpoints under /eth/v1alpha1, but uses a different name for register_validator
+	prysmRegisterValidatorPath = "/eth/v1alpha1/validator/registration"
 )
 
 type RegisterValidatorRequest = jsontypes.RegisterValidatorRequest
@@ -158,6 +171,27 @@ func (gbp *GuardedBeaconProxy) limitRequestBodyHandlerFunc(next httpGuard) httpG
 	}
 }
 
+// isGuardedAlias returns true for any path which an upstream might treat as a guarded endpoint.
+//
+// Upstreams vary in how they handle trailing slashes, path parameters, and case, so this matches
+// any path containing a guarded endpoint's name. The exact paths are routed to the guards before
+// this is checked, so anything that matches here would otherwise be proxied without being guarded.
+func (gbp *GuardedBeaconProxy) isGuardedAlias(r *http.Request, _ *mux.RouteMatch) bool {
+	path := strings.ToLower(r.URL.Path)
+	isAlias := false
+
+	if gbp.PrepareBeaconProposerGuard != nil {
+		isAlias = isAlias || strings.Contains(path, prepareBeaconProposerName)
+	}
+
+	if gbp.RegisterValidatorGuard != nil {
+		isAlias = isAlias || strings.Contains(path, registerValidatorName)
+		isAlias = isAlias || strings.Contains(path, prysmRegisterValidatorPath)
+	}
+
+	return isAlias
+}
+
 // Serve attaches the proxy to the provided listener(s)
 //
 // Serve blocks until Stop is called or an error is encountered.
@@ -168,8 +202,12 @@ func (gbp *GuardedBeaconProxy) Serve(httpListener net.Listener, grpcListener *ne
 
 	router := mux.NewRouter()
 
+	// Middleware runs in the order it's added. This must be first, so that authentication and the guards
+	// only see headers that the upstream will see.
+	router.Use(hopByHopMiddleware)
+
 	if gbp.PrepareBeaconProposerGuard != nil {
-		router.Path("/eth/v1/validator/prepare_beacon_proposer").HandlerFunc(
+		router.Path(prepareBeaconProposerPath).HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
 				if gbp.limitRequestBodyHandlerFunc(gbp.prepareBeaconProposer)(w, r) {
 					gbp.proxy.ServeHTTP(w, r)
@@ -179,7 +217,7 @@ func (gbp *GuardedBeaconProxy) Serve(httpListener net.Listener, grpcListener *ne
 	}
 
 	if gbp.RegisterValidatorGuard != nil {
-		router.Path("/eth/v1/validator/register_validator").HandlerFunc(
+		router.Path(registerValidatorPath).HandlerFunc(
 			func(w http.ResponseWriter, r *http.Request) {
 				if gbp.limitRequestBodyHandlerFunc(gbp.registerValidator)(w, r) {
 					gbp.proxy.ServeHTTP(w, r)
@@ -187,6 +225,12 @@ func (gbp *GuardedBeaconProxy) Serve(httpListener net.Listener, grpcListener *ne
 			},
 		)
 	}
+
+	router.MatcherFunc(gbp.isGuardedAlias).HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			gbp.httpError(w, http.StatusNotFound, fmt.Errorf("unknown endpoint"))
+		},
+	)
 
 	router.PathPrefix("/").Handler(gbp.proxy)
 
