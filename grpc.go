@@ -24,15 +24,20 @@ import (
 // The authentication method must be based on gRPC Metadata, as gRPC does not
 // support BasicAuth out of box.
 //
+// The method is the full name of what's being called, such as "/ethereum.eth.v1alpha1.Node/GetHealth".
+// As with the headers of the request passed to HTTPAuthenticator, any changes to the Metadata also apply
+// to what gets proxied.
+//
 // Returning an AuthenticationStatus other than Allowed will prevent the request
 // from being proxied. You may optionally return a Context, which will be passed
 // to the PrepareBeaconProposerGuard/RegisterValidatorGuard functions provided.
-// In particular, conext.WithValue allows the authentication method to share state
-// with the guard methods.
+// In particular, context.WithValue allows the authentication method to share state
+// with the guard methods. It should be derived from the Context provided, which is
+// canceled when the client disconnects.
 //
 // Any error returned will be sent back to the client, so do not encode sensitive
 // information.
-type GRPCAuthenticator func(metadata.MD) (AuthenticationStatus, context.Context, error)
+type GRPCAuthenticator func(ctx context.Context, method string, md metadata.MD) (AuthenticationStatus, context.Context, error)
 
 // Fee recipients of any other length would be truncated or padded before being guarded,
 // and the upstream may not do so in the same way.
@@ -54,6 +59,30 @@ func (gbp *GuardedBeaconProxy) recoverPanic(err *error) {
 	}
 	printf("panic serving gRPC: %v\n%s", r, debug.Stack())
 	*err = status.Error(codes.Internal, "internal error")
+}
+
+// streamWithContext replaces the context of a stream
+type streamWithContext struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *streamWithContext) Context() context.Context {
+	return s.ctx
+}
+
+// replaceMessage replaces what the proxy forwards with the encoding of v.
+//
+// As with replaceRequestBody, this ensures that the upstream sees what the guard saw. The client's bytes
+// could contain fields that the upstream knows but we don't, so v must have been parsed without them.
+func replaceMessage(m proto.Message, v proto.Message) error {
+	body, err := proto.Marshal(v)
+	if err != nil {
+		return status.Error(codes.Internal, "internal error")
+	}
+
+	m.ProtoReflect().SetUnknown(body)
+	return nil
 }
 
 type prepareBeaconProposerStreamGuard struct {
@@ -82,7 +111,7 @@ func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) (err error) {
 	pbp := &prysmpb.PrepareBeaconProposerRequest{}
 
 	unknown := []byte(pbMsg.ProtoReflect().GetUnknown())
-	err = proto.Unmarshal(unknown, pbp)
+	err = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(unknown, pbp)
 	if err != nil {
 		return status.Error(codes.Internal, "internal error")
 	}
@@ -98,7 +127,7 @@ func (g *prepareBeaconProposerStreamGuard) RecvMsg(m interface{}) (err error) {
 
 	s, err := g.gbp.PrepareBeaconProposerGuard(normalized, g.ctx)
 	if s == Allowed {
-		return nil
+		return replaceMessage(pbMsg, pbp)
 	}
 
 	msg := ""
@@ -131,7 +160,7 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) (err er
 	svr := &prysmpb.SignedValidatorRegistrationsV1{}
 
 	unknown := []byte(pbMsg.ProtoReflect().GetUnknown())
-	err = proto.Unmarshal(unknown, svr)
+	err = proto.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(unknown, svr)
 	if err != nil {
 		return status.Error(codes.Internal, "internal error")
 	}
@@ -153,7 +182,7 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) (err er
 
 	s, err := g.gbp.RegisterValidatorGuard(normalized, g.ctx)
 	if s == Allowed {
-		return nil
+		return replaceMessage(pbMsg, svr)
 	}
 
 	msg := ""
@@ -184,16 +213,15 @@ func (gbp *GuardedBeaconProxy) payloadInterceptor() grpc.StreamServerInterceptor
 			return status.Errorf(codes.Unimplemented, "unknown service %s", method[1])
 		}
 
-		var authCtx context.Context
+		authCtx := stream.Context()
 
 		if gbp.GRPCAuthenticator != nil {
-			ctx := stream.Context()
-			md, exists := metadata.FromIncomingContext(ctx)
+			md, exists := metadata.FromIncomingContext(authCtx)
 			if !exists {
 				return status.Error(codes.Unauthenticated, "no metadata on inbound request")
 			}
 
-			s, ctx, err := gbp.GRPCAuthenticator(md)
+			s, ctx, err := gbp.GRPCAuthenticator(authCtx, info.FullMethod, md)
 			if s != Allowed {
 				msg := ""
 				if err != nil {
@@ -201,7 +229,15 @@ func (gbp *GuardedBeaconProxy) payloadInterceptor() grpc.StreamServerInterceptor
 				}
 				return status.Error(s.grpcStatus(), msg)
 			}
-			authCtx = ctx
+			if ctx != nil {
+				authCtx = ctx
+			}
+
+			// The proxy gets the metadata from the stream, so pass on any changes the authenticator made to it
+			stream = &streamWithContext{
+				ServerStream: stream,
+				ctx:          metadata.NewIncomingContext(stream.Context(), md),
+			}
 		}
 
 		if method[2] == "PrepareBeaconProposer" && gbp.PrepareBeaconProposerGuard != nil {

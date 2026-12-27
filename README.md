@@ -20,7 +20,7 @@ For example, a proxy can be instantiated like so:
                         // Add your authentication here
                         return gbp.Authorized, nil, nil
                 },
-                GRPCAuthenticator:          func(md metadata.MD) (AuthenticationStatus, context.Context, error) {
+                GRPCAuthenticator:          func(ctx context.Context, method string, md metadata.MD) (AuthenticationStatus, context.Context, error) {
                         // Add your authentication here
                         return gbp.Authorized, nil, nil
                 },
