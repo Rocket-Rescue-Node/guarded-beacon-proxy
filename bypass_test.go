@@ -244,6 +244,13 @@ func (m *recordingGRPC) PrepareBeaconProposer(ctx context.Context, req *ethpbv1a
 	return &empty.Empty{}, nil
 }
 
+func (m *recordingGRPC) DomainData(_ context.Context, req *ethpbv1alpha1.DomainRequest) (*ethpbv1alpha1.DomainResponse, error) {
+	m.Lock()
+	defer m.Unlock()
+	m.requests = append(m.requests, req)
+	return &ethpbv1alpha1.DomainResponse{}, nil
+}
+
 func (m *recordingGRPC) SubmitValidatorRegistrations(_ context.Context, req *ethpbv1alpha1.SignedValidatorRegistrationsV1) (*empty.Empty, error) {
 	m.Lock()
 	defer m.Unlock()
@@ -333,6 +340,60 @@ func TestGRPCUnknownFieldsNotProxied(t *testing.T) {
 	for i := range expected {
 		assert.Assert(t, proto.Equal(rec.requests[i], expected[i]), "got %v", rec.requests[i])
 	}
+}
+
+func TestGRPCMessageGuard(t *testing.T) {
+	type contextKey struct{}
+	rec := &recordingGRPC{}
+	gbp, start, stop := preWithServer(t, rec)
+	setStrictGuards(gbp)
+	gbp.GRPCAuthenticator = func(ctx context.Context, _ string, _ metadata.MD) (AuthenticationStatus, context.Context, error) {
+		return Allowed, context.WithValue(ctx, contextKey{}, "bob"), nil
+	}
+	var methods []string
+	gbp.GRPCMessageGuard = func(method string, message []byte, ctx context.Context) (AuthenticationStatus, error) {
+		methods = append(methods, method)
+		if ctx.Value(contextKey{}) != "bob" {
+			t.Error("expected the authenticator's context")
+		}
+		req := &ethpbv1alpha1.DomainRequest{}
+		if err := proto.Unmarshal(message, req); err != nil {
+			return BadRequest, err
+		}
+		switch req.Epoch {
+		case 1:
+			return Allowed, nil
+		case 2:
+			panic("epoch 2")
+		}
+		return Forbidden, fmt.Errorf("wrong epoch")
+	}
+	client := start()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	allowed := &ethpbv1alpha1.DomainRequest{Epoch: 1, Domain: []byte("hello")}
+	// Unlike the other guards, this one doesn't know the message's type, so it can't drop unknown fields
+	allowed.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 1000, protowire.VarintType), 1))
+	expected := proto.Clone(allowed)
+	_, err := client.DomainData(ctx, allowed)
+	assert.NilError(t, err)
+	for _, refused := range []*ethpbv1alpha1.DomainRequest{{}, {Epoch: 2}, {Epoch: 3}} {
+		_, err := client.DomainData(ctx, refused)
+		assert.Assert(t, err != nil, refused)
+	}
+
+	// Methods with guards of their own don't use it
+	assert.NilError(t, prepareBeaconProposer(client, goodRecipient))
+	assert.NilError(t, registerValidator(client, goodRecipient))
+
+	assert.NilError(t, stop(t))
+	const method = "/ethereum.eth.v1alpha1.BeaconNodeValidator/DomainData"
+	assert.DeepEqual(t, methods, []string{method, method, method, method})
+	rec.Lock()
+	defer rec.Unlock()
+	assert.Equal(t, len(rec.requests), 3)
+	assert.Assert(t, proto.Equal(rec.requests[0], expected), rec.requests[0])
 }
 
 func TestGRPCMalformedMethod(t *testing.T) {

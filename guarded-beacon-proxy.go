@@ -92,6 +92,8 @@ type GuardedBeaconProxy struct {
 	PrepareBeaconProposerGuard PrepareBeaconProposerGuard
 	// Optional RegisterValidatorGuard
 	RegisterValidatorGuard RegisterValidatorGuard
+	// Optional guard for all other gRPC messages
+	GRPCMessageGuard GRPCMessageGuard
 
 	server    http.Server
 	proxy     *httputil.ReverseProxy

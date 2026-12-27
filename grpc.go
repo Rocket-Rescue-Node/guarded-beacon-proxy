@@ -39,6 +39,15 @@ import (
 // information.
 type GRPCAuthenticator func(ctx context.Context, method string, md metadata.MD) (AuthenticationStatus, context.Context, error)
 
+// GRPCMessageGuard is a function that validates whether or not a message from a client should be proxied. The provided
+// Context is whatever was returned by the authenticator.
+//
+// It's called with every message that the other guards don't get. The method is its full name, such as
+// "/ethereum.eth.v1alpha1.BeaconNodeValidator/DomainData", and the message is encoded, so it's up to the guard to decode
+// the ones it's interested in. It mustn't modify the message, which is proxied as it is, even if it has fields that the
+// guard doesn't know about.
+type GRPCMessageGuard func(method string, message []byte, ctx context.Context) (AuthenticationStatus, error)
+
 // Fee recipients of any other length would be truncated or padded before being guarded,
 // and the upstream may not do so in the same way.
 var errInvalidFeeRecipient = status.Error(codes.InvalidArgument, "invalid fee recipient length")
@@ -193,6 +202,39 @@ func (g *submitValidatorRegistrationsStreamGuard) RecvMsg(m interface{}) (err er
 	return status.Error(s.grpcStatus(), msg)
 }
 
+type messageStreamGuard struct {
+	grpc.ServerStream
+	gbp    *GuardedBeaconProxy
+	method string
+	ctx    context.Context
+}
+
+func (g *messageStreamGuard) RecvMsg(m interface{}) (err error) {
+	defer g.gbp.recoverPanic(&err)
+
+	// Receive the message before inspecting it. The proxy only forwards m if we return nil.
+	if err := g.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+
+	pbMsg, ok := m.(proto.Message)
+	if !ok {
+		return status.Error(codes.Internal, "invalid request")
+	}
+
+	s, err := g.gbp.GRPCMessageGuard(g.method, pbMsg.ProtoReflect().GetUnknown(), g.ctx)
+	if s == Allowed {
+		return nil
+	}
+
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+
+	return status.Error(s.grpcStatus(), msg)
+}
+
 func (gbp *GuardedBeaconProxy) payloadInterceptor() grpc.StreamServerInterceptor {
 	services := map[string]any{
 		"ethereum.eth.v1alpha1.BeaconChain":         struct{}{},
@@ -252,6 +294,15 @@ func (gbp *GuardedBeaconProxy) payloadInterceptor() grpc.StreamServerInterceptor
 			wrapper := &submitValidatorRegistrationsStreamGuard{
 				ServerStream: stream,
 				gbp:          gbp,
+				ctx:          authCtx,
+			}
+
+			return handler(srv, wrapper)
+		} else if gbp.GRPCMessageGuard != nil {
+			wrapper := &messageStreamGuard{
+				ServerStream: stream,
+				gbp:          gbp,
+				method:       info.FullMethod,
 				ctx:          authCtx,
 			}
 
