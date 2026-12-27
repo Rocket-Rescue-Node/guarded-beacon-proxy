@@ -30,7 +30,7 @@ import (
 //
 // Returning an AuthenticationStatus other than Allowed will prevent the request
 // from being proxied. You may optionally return a Context, which will be passed
-// to the PrepareBeaconProposerGuard/RegisterValidatorGuard functions provided.
+// to the guard functions provided.
 // In particular, context.WithValue allows the authentication method to share state
 // with the guard methods. It should be derived from the Context provided, which is
 // canceled when the client disconnects.

@@ -92,6 +92,8 @@ type GuardedBeaconProxy struct {
 	PrepareBeaconProposerGuard PrepareBeaconProposerGuard
 	// Optional RegisterValidatorGuard
 	RegisterValidatorGuard RegisterValidatorGuard
+	// Optional guard for all other HTTP requests
+	HTTPRequestGuard HTTPRequestGuard
 	// Optional guard for all other gRPC messages
 	GRPCMessageGuard GRPCMessageGuard
 
@@ -233,6 +235,16 @@ func (gbp *GuardedBeaconProxy) Serve(httpListener net.Listener, grpcListener *ne
 			gbp.httpError(w, http.StatusNotFound, fmt.Errorf("unknown endpoint"))
 		},
 	)
+
+	if gbp.HTTPRequestGuard != nil {
+		router.PathPrefix("/").HandlerFunc(
+			func(w http.ResponseWriter, r *http.Request) {
+				if gbp.guardHTTPRequest(w, r) {
+					gbp.proxy.ServeHTTP(w, r)
+				}
+			},
+		)
+	}
 
 	router.PathPrefix("/").Handler(gbp.proxy)
 

@@ -29,6 +29,7 @@ const goodRecipientHex = "0xabcf8e0d4e9587369b2301d0790347320302cc09"
 const badRecipientHex = "0x6666666666666666666666666666666666666666"
 
 type recordedRequest struct {
+	uri           string
 	header        http.Header
 	contentLength int64
 	body          []byte
@@ -44,7 +45,7 @@ func (rec *recorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	rec.Lock()
 	defer rec.Unlock()
-	rec.requests = append(rec.requests, recordedRequest{r.Header.Clone(), r.ContentLength, body})
+	rec.requests = append(rec.requests, recordedRequest{r.RequestURI, r.Header.Clone(), r.ContentLength, body})
 	fmt.Fprint(w, okBody)
 }
 
@@ -225,6 +226,74 @@ func TestHopByHopHeaders(t *testing.T) {
 }
 
 // recordingGRPC records the requests, fee recipients and metadata which reach the upstream
+func TestHTTPRequestGuard(t *testing.T) {
+	type contextKey struct{}
+	rec := &recorder{}
+	ts := httptest.NewServer(rec)
+	defer ts.Close()
+	gbp, start, stop := newGbp(t, ts)
+	setStrictGuards(gbp)
+	// Smaller than the bodies below, as it only applies to the other guards
+	gbp.MaxRequestBodySize = 4
+	gbp.HTTPAuthenticator = func(r *http.Request) (AuthenticationStatus, context.Context, error) {
+		if r.URL.Path == "/unauthorized" {
+			return Unauthorized, nil, nil
+		}
+		return Allowed, context.WithValue(r.Context(), contextKey{}, "bob"), nil
+	}
+	var paths []string
+	gbp.HTTPRequestGuard = func(r *http.Request) (AuthenticationStatus, error) {
+		paths = append(paths, r.URL.Path)
+		if r.Context().Value(contextKey{}) != "bob" {
+			t.Error("expected the authenticator's context")
+		}
+		switch r.URL.Path {
+		case "/changed":
+			r.URL.RawQuery = "a=1"
+			r.Body = io.NopCloser(strings.NewReader("HELLO"))
+		case "/refused":
+			return Forbidden, fmt.Errorf("wrong path")
+		}
+		return Allowed, nil
+	}
+	go start(t)
+	defer stop()
+	base := "http://" + gbp.Addr
+
+	for _, tc := range []struct {
+		uri, body string
+		code      int
+		// Empty if it shouldn't be proxied
+		proxiedURI, proxiedBody string
+	}{
+		{"/unchanged?a=1&a=2", "hello", http.StatusOK, "/unchanged?a=1&a=2", "hello"},
+		{"/changed?a=1&a=2", "hello", http.StatusOK, "/changed?a=1", "HELLO"},
+
+		// These don't get to the guard
+		{"/unauthorized", "hello", http.StatusUnauthorized, "", ""},
+		{pbpPath, "[]", http.StatusOK, pbpPath, "[]"},
+		{pbpPath + "/", "[]", http.StatusNotFound, "", ""},
+		{rvPath, "[]", http.StatusOK, rvPath, "[]"},
+	} {
+		assert.Equal(t, post(t, base+tc.uri, tc.body, jsonHeaders()), tc.code, tc.uri)
+		requests := rec.take()
+		if tc.proxiedURI == "" {
+			assert.Equal(t, len(requests), 0, tc.uri)
+			continue
+		}
+		assert.Equal(t, len(requests), 1, tc.uri)
+		assert.Equal(t, requests[0].uri, tc.proxiedURI)
+		assert.Equal(t, string(requests[0].body), tc.proxiedBody, tc.uri)
+	}
+
+	res, err := http.Get(base + "/refused")
+	assert.NilError(t, err)
+	assertResp(t, res, `{"error":"wrong path"}`, http.StatusForbidden)
+	assert.NilError(t, res.Body.Close())
+	assert.Equal(t, len(rec.take()), 0)
+	assert.DeepEqual(t, paths, []string{"/unchanged", "/changed", "/refused"})
+}
+
 type recordingGRPC struct {
 	mockServer
 	sync.Mutex
@@ -394,6 +463,31 @@ func TestGRPCMessageGuard(t *testing.T) {
 	defer rec.Unlock()
 	assert.Equal(t, len(rec.requests), 3)
 	assert.Assert(t, proto.Equal(rec.requests[0], expected), rec.requests[0])
+}
+
+// Without PrepareBeaconProposerGuard and RegisterValidatorGuard, HTTPRequestGuard and GRPCMessageGuard guard everything
+func TestOtherGuardsUnset(t *testing.T) {
+	gbp, start, stop := pre(t)
+	var guarded []string
+	gbp.HTTPRequestGuard = func(r *http.Request) (AuthenticationStatus, error) {
+		guarded = append(guarded, r.URL.Path)
+		return Forbidden, nil
+	}
+	gbp.GRPCMessageGuard = func(method string, _ []byte, _ context.Context) (AuthenticationStatus, error) {
+		guarded = append(guarded, method)
+		return Forbidden, nil
+	}
+	client := start()
+
+	for _, path := range []string{pbpPath, pbpPath + "/", rvPath} {
+		assert.Equal(t, post(t, "http://"+gbp.Addr+path, "[]", jsonHeaders()), http.StatusForbidden)
+	}
+	assert.Assert(t, prepareBeaconProposer(client, goodRecipient) != nil)
+	assert.Assert(t, registerValidator(client, goodRecipient) != nil)
+
+	assert.NilError(t, stop(t))
+	const service = "/ethereum.eth.v1alpha1.BeaconNodeValidator/"
+	assert.DeepEqual(t, guarded, []string{pbpPath, pbpPath + "/", rvPath, service + "PrepareBeaconProposer", service + "SubmitValidatorRegistrations"})
 }
 
 func TestGRPCMalformedMethod(t *testing.T) {
