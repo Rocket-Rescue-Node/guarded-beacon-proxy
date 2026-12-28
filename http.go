@@ -20,13 +20,23 @@ import (
 //
 // Returning an AuthenticationStatus other than Allowed will prevent the request
 // from being proxied. You may optionally return a Context, which will be passed
-// to the PrepareBeaconProposerGuard/RegisterValidatorGuard functions provided.
+// to the guard functions provided.
 // In particular, conext.WithValue allows the authentication method to share state
 // with the guard methods.
 //
 // Any error returned will be sent back to the client, so do not encode sensitive
 // information.
 type HTTPAuthenticator func(*http.Request) (AuthenticationStatus, context.Context, error)
+
+// HTTPRequestGuard is a function that validates whether or not an HTTP request should be proxied. The request's Context
+// is whatever was returned by the authenticator.
+//
+// It's called with every request that the other guards don't get. Any changes it makes to the request also apply to what
+// gets proxied, so if it reads the body, it must replace it. MaxRequestBodySize doesn't apply to these requests.
+//
+// The upstream may not read a request as the guard did, e.g., if it has the same query parameter twice, so the guard
+// should refuse or change anything ambiguous.
+type HTTPRequestGuard func(*http.Request) (AuthenticationStatus, error)
 
 var errContentEncoding = errors.New("content encoding is not supported")
 
@@ -115,6 +125,16 @@ func (gbp *GuardedBeaconProxy) httpError(w http.ResponseWriter, code int, err er
 		escaped, _ := json.Marshal(err.Error())
 		fmt.Fprintf(w, "{\"error\":%s}\n", escaped)
 	}
+}
+
+func (gbp *GuardedBeaconProxy) guardHTTPRequest(w http.ResponseWriter, r *http.Request) bool {
+	status, err := gbp.HTTPRequestGuard(r)
+	if status != Allowed {
+		gbp.httpError(w, status.httpStatus(), err)
+		return false
+	}
+
+	return true
 }
 
 func (gbp *GuardedBeaconProxy) prepareBeaconProposer(w http.ResponseWriter, r *http.Request) bool {

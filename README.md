@@ -45,7 +45,7 @@ However, because `register_validator` requires a signature from the VC, it is no
 You should establish which fee recipients are valid for which public keys out-of-band, ie, by looking at 0x01 credentials for the validator on the Beacon Chain.
 If you are operating the proxy for a LST, for instance, `register_validator` and `prepare_beacon_proposer` should both be guarded to prevent theft by node operators from the protocol itself, instead of just from one another.
 
-Authenticating requests is useful to control who can connect to your Beacon Nodes, and shouldn't be overlooked just because of the fee recipient guards- many other paths are only guarded by authentication.
+Authenticating requests is useful to control who can connect to your Beacon Nodes, and shouldn't be overlooked just because of the fee recipient guards- many other paths are only guarded by authentication, unless you also set `HTTPRequestGuard` and `GRPCMessageGuard`.
 For example, Rocket-Rescue-Node provides our users with HMAC credentials that encode some useful data to us, such as time limits and the address of the connecting node's Rocket Pool wallet.
 
 See [Rescue-Proxy](https://github.com/rocket-rescue-node/rescue-proxy) as a reference implementation.
