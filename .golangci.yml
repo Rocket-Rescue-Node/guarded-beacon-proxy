@@ -1,0 +1,21 @@
+version: "2"
+
+linters:
+  exclusions:
+    presets:
+      # Unchecked errors from Close, Fprintf, and so on
+      - std-error-handling
+    rules:
+      # Prysm deprecated its entire gRPC API, but its validator client still uses it, so we have to support it
+      - linters:
+          - staticcheck
+        text: "SA1019: .*github.com/OffchainLabs/prysm/v7/proto/"
+      # The replacement, NewClient, can't wait for the connection, so we'd no longer fail to start without one
+      - linters:
+          - staticcheck
+        text: "SA1019: google.golang.org/grpc.(DialContext|WithBlock) "
+      # Changing the order of its return values would break anything that uses it
+      - linters:
+          - staticcheck
+        path: ssz/types.go
+        text: "ST1008: "
